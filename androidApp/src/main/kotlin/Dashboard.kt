@@ -26,13 +26,11 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import dev.awgproxy.shared.Protocol
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 
 import androidx.compose.ui.unit.dp
@@ -131,17 +129,13 @@ fun Home(state: Library, running: Boolean, status: String, busy: Boolean,
                     }
                 }
                 if (state.entries.isEmpty()) item {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        IconButton(onClick = scan, enabled = enabled, modifier = Modifier.semantics {
-                            contentDescription = "Сканировать QR-код"
-                        }) { QrIcon() }
-                        OutlinedButton(onClick = importFile, modifier = Modifier.weight(1f), enabled = enabled) {
-                            Text("Файл .conf")
-                        }
-                        FilledTonalButton(onClick = { edit(null) }, modifier = Modifier.weight(1f), enabled = enabled) {
-                            Text("Вручную")
-                        }
-                    }
+                    Text(
+                        "Нажмите «+» в правом верхнем углу, чтобы отсканировать QR-код, выбрать файл .conf или добавить туннель вручную.",
+                        modifier = Modifier.padding(horizontal = 6.dp),
+                        color = muted,
+                        fontSize = 15.sp,
+                        lineHeight = 22.sp
+                    )
                 }
                 if (!collapsed) items(state.entries, key = { it.name }) { item ->
                     ProfileRow(item, item == state.current, enabled, { select(item) }, { edit(item) }, { removing = item })
