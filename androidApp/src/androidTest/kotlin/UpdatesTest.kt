@@ -29,9 +29,19 @@ class UpdatesTest {
 
     @Test fun periodicJob() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        Updates.start(context)
-        val job = checkNotNull(context.getSystemService(JobScheduler::class.java).getPendingJob(Updates.JOB))
-        assertTrue(job.isPeriodic && job.isPersisted)
-        assertEquals(TimeUnit.HOURS.toMillis(3), job.intervalMillis)
+        val scheduler = context.getSystemService(JobScheduler::class.java)
+        val original = Updates.automatic(context)
+        try {
+            Updates.setAutomatic(context, true)
+            val job = checkNotNull(scheduler.getPendingJob(Updates.JOB))
+            assertTrue(job.isPeriodic && job.isPersisted)
+            assertEquals(TimeUnit.HOURS.toMillis(3), job.intervalMillis)
+            Updates.setAutomatic(context, false)
+            assertFalse(Updates.automatic(context))
+            Updates.start(context)
+            assertNull(scheduler.getPendingJob(Updates.JOB))
+        } finally {
+            Updates.setAutomatic(context, original)
+        }
     }
 }

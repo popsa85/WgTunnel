@@ -71,7 +71,18 @@ fun AppSettings(state: Library, busy: Boolean, addTile: () -> Unit, save: (Libra
         Surface(shape = round, modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Wg Tunnel  ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.titleLarge)
-                Note("GitHub Releases · При запуске и каждые 3 часа")
+                var automatic by remember(context) { mutableStateOf(Updates.automatic(context)) }
+                Row(
+                    Modifier.fillMaxWidth().toggleable(automatic, role = Role.Switch) {
+                        Updates.setAutomatic(context, it)
+                        automatic = it
+                    },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text("Проверять обновления автоматически", Modifier.weight(1f))
+                    Switch(checked = automatic, onCheckedChange = null)
+                }
                 if (update.message.isNotEmpty()) Text(update.message, color = MaterialTheme.colorScheme.primary)
                 if (update.release != null) {
                     Button(onClick = {
@@ -81,7 +92,7 @@ fun AppSettings(state: Library, busy: Boolean, addTile: () -> Unit, save: (Libra
                     }
                 }
                 OutlinedButton(onClick = Updates::checkNow, enabled = !update.busy,
-                    modifier = Modifier.fillMaxWidth()) { Text("Проверить обновления") }
+                    modifier = Modifier.fillMaxWidth()) { Text("Проверить сейчас") }
             }
         }
         Tile(onClick = addTile) {

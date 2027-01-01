@@ -34,9 +34,23 @@ internal object Updates {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val state = MutableStateFlow(UpdateState())
 
+    private fun preferences(context: Context) =
+        context.getSharedPreferences("updates", Context.MODE_PRIVATE)
+
+    fun automatic(context: Context) = preferences(context).getBoolean("automatic", true)
+
+    fun setAutomatic(context: Context, enabled: Boolean) {
+        preferences(context).edit().putBoolean("automatic", enabled).apply()
+        start(context)
+    }
+
     fun start(context: Context) {
         val app = context.applicationContext
         val scheduler = app.getSystemService(JobScheduler::class.java)
+        if (!automatic(app)) {
+            scheduler.cancel(JOB)
+            return
+        }
         if (scheduler.getPendingJob(JOB) == null) {
             scheduler.schedule(JobInfo.Builder(JOB, ComponentName(app, UpdateJob::class.java))
                 .setPeriodic(TimeUnit.HOURS.toMillis(3))
@@ -106,7 +120,7 @@ internal object Updates {
             state.value = previous
             throw e
         } catch (_: Exception) {
-            state.value = previous.copy(message = "Не удалось проверить GitHub Releases")
+            state.value = previous.copy(message = "Не удалось проверить обновления")
         } finally { lock.unlock() }
     }
 
@@ -212,6 +226,7 @@ internal object Updates {
 class UpdateJob : JobService() {
     private var work: Job? = null
     override fun onStartJob(params: JobParameters): Boolean {
+        if (!Updates.automatic(this)) return false
         work = CoroutineScope(Dispatchers.Main).launch {
             Updates.checkRelease()
             jobFinished(params, false)
