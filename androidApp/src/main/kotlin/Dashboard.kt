@@ -263,6 +263,7 @@ private fun Connection(name: String?, running: Boolean, status: String, action: 
                        activate: () -> Unit) {
     val history by Session.history.collectAsState()
     val link by Session.link.collectAsState()
+    val remaining by Session.remainingSeconds.collectAsState()
     val active = running && link == Link.ESTABLISHED
     val accent = when {
         active -> mint
@@ -344,7 +345,7 @@ private fun Connection(name: String?, running: Boolean, status: String, action: 
             !running -> name?.let { "$it  ·  VPN отключён" } ?: "Добавьте первый туннель"
             link == Link.UNAVAILABLE -> "Все туннели недоступны · повторяем попытки"
             link == Link.NO_REPLY -> "Сервер не отвечает · повторяем попытки"
-            !active -> "Подключение к «${name.orEmpty()}»…"
+            !active -> "Подключение к «${name.orEmpty()}»…" + (remaining?.let { " · $it с" } ?: "")
             status.startsWith("Нет входящих") -> status
             else -> "${name.orEmpty()}  ·  VPN подключён"
         }, color=if (link == Link.UNAVAILABLE) coral else if (running) accent else muted, fontSize=15.sp, maxLines=2, overflow=TextOverflow.Ellipsis)

@@ -18,6 +18,7 @@ data class Sample(val time: Long, val sent: Long, val received: Long)
 enum class Link { IDLE, CONNECTING, ESTABLISHED, NO_REPLY, UNAVAILABLE }
 
 object Session {
+    val remainingSeconds = MutableStateFlow<Int?>(null)
     val activeName = MutableStateFlow<String?>(null)
     val selectedName = MutableStateFlow<String?>(null)
     val link = MutableStateFlow(Link.IDLE)
@@ -83,6 +84,7 @@ class TunnelService : VpnService() {
                 Session.status.value = "Ошибка TUN или UDP. Проверьте сеть и разрешение VPN"
             } finally {
                 clearAlert()
+                Session.remainingSeconds.value = null
                 Session.activeName.value = null
                 if (stopping) Session.status.value = "Отключено"
                 Session.endpointIp.value = null
@@ -140,7 +142,7 @@ class TunnelService : VpnService() {
     }
 
     // Resolve backup hosts on the physical network even when the previous VPN DNS is down.
-    private fun resolve(host: String): InetAddress {
+    private fun resolve(host: String, deadline: Failover.Attempt): InetAddress {
         Os.inet_pton(AF_INET, host)?.let { return it }
         Os.inet_pton(AF_INET6, host)?.let { return it }
         val cm = getSystemService(android.net.ConnectivityManager::class.java)
@@ -151,7 +153,26 @@ class TunnelService : VpnService() {
         }
         val network = cm.activeNetwork?.takeIf(::usable) ?: cm.allNetworks.firstOrNull(::usable)
             ?: throw UnknownHostException()
-        return network.getByName(host)
+        val lookup = java.util.concurrent.FutureTask { network.getByName(host) }
+        Thread(lookup, "VPN DNS").start()
+        try {
+            while (!stopping && deadline.remainingMs(elapsedRealtime()) > 0) {
+                try {
+                    return lookup.get(100, java.util.concurrent.TimeUnit.MILLISECONDS)
+                } catch (_: java.util.concurrent.TimeoutException) {
+                    updateCountdown(deadline)
+                }
+            }
+            throw UnknownHostException()
+        } catch (_: java.util.concurrent.ExecutionException) {
+            throw UnknownHostException()
+        } finally {
+            lookup.cancel(true)
+        }
+    }
+
+    private fun updateCountdown(deadline: Failover.Attempt) {
+        Session.remainingSeconds.value = deadline.secondsLeft(elapsedRealtime())
     }
 
     private fun runAutomatic(rules: Library) {
@@ -169,7 +190,10 @@ class TunnelService : VpnService() {
                 Session.activeName.value = entry.name
                 var established = false
                 try {
-                    val endpoint = resolve(p.host)
+                    val deadline = Failover.Attempt(elapsedRealtime())
+                    updateCountdown(deadline)
+                    val endpoint = resolve(p.host, deadline)
+                    if (deadline.remainingMs(elapsedRealtime()) == 0L) throw SocketTimeoutException()
                     if (stopping) return
                     DatagramSocket(p.localPort).use { socket ->
                         check(protect(socket))
@@ -177,7 +201,11 @@ class TunnelService : VpnService() {
                         Session.endpointIp.value = endpoint.hostAddress
                         ParcelFileDescriptor.fromDatagramSocket(socket).use { udp ->
                             p.open().use { tunnel ->
-                                pump(p, checkNotNull(tun).fileDescriptor, udp.fileDescriptor, tunnel) {
+                                // A stalled UDP operation must not hold up the failover loop.
+                                val fd = udp.fileDescriptor
+                                Os.fcntlInt(fd, F_SETFL, Os.fcntlInt(fd, F_GETFL, 0) or O_NONBLOCK)
+                                pump(p, checkNotNull(tun).fileDescriptor, fd, tunnel, deadline) {
+                                    Session.remainingSeconds.value = null
                                     if (installed !== p) {
                                         val old = tun
                                         tun = checkNotNull(vpnBuilder(p, rules).establish())
@@ -240,6 +268,7 @@ class TunnelService : VpnService() {
 
     private fun pump(p: Profile, tun: java.io.FileDescriptor, udp: java.io.FileDescriptor,
                      tunnel: dev.awgproxy.shared.PacketTunnel,
+                     deadline: Failover.Attempt? = null,
                      onReady: (() -> java.io.FileDescriptor)? = null) {
         var ready = onReady == null
         val attempt = elapsedRealtime()
@@ -306,7 +335,10 @@ class TunnelService : VpnService() {
                     if (!ready && now - attempt >= 1500) {
                         Session.link.compareAndSet(Link.ESTABLISHED, Link.CONNECTING)
                     }
-                    if (!ready && now - attempt >= Failover.HANDSHAKE_MS) return
+                    if (!ready) {
+                        if (checkNotNull(deadline).remainingMs(now) == 0L) return
+                        updateCountdown(deadline)
+                    }
                     if (ready && now - lastReply >= Failover.QUIET_MS) return
                 }
                 if (now >= nextTick) {

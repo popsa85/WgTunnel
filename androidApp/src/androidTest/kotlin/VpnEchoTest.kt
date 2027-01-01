@@ -36,9 +36,20 @@ class VpnEchoTest {
             Session.routing = rules
             echo(ctx)
         }
+        val prefs = ctx.getSharedPreferences("vpn", 0)
+        val old = prefs.getBoolean("failover", false)
+        try {
+            prefs.edit().putBoolean("failover", true).apply()
+            DatagramSocket(0, InetAddress.getByName("127.0.0.1")).use { silent ->
+                Session.routing = Library(mode = Mode.INCLUDE, included = setOf(ctx.packageName))
+                echo(ctx, silent)
+            }
+        } finally {
+            prefs.edit().putBoolean("failover", old).apply()
+        }
     }
 
-    private fun echo(ctx: android.content.Context) {
+    private fun echo(ctx: android.content.Context, silent: DatagramSocket? = null) {
         val rng = SecureRandom()
         fun key() = ByteArray(32).also(rng::nextBytes)
         fun b64(bytes: ByteArray) = Base64.encodeToString(bytes, Base64.NO_WRAP)
@@ -49,7 +60,7 @@ class VpnEchoTest {
         val service = Intent(ctx, TunnelService::class.java).setAction("connect")
         DatagramSocket(0, InetAddress.getByName("127.0.0.1")).use { server ->
             server.soTimeout = 5000
-            val profile = Profile("""
+            val config = """
                 [Interface]
                 PrivateKey = ${b64(a)}
                 Address = 10.77.0.2/32
@@ -60,10 +71,23 @@ class VpnEchoTest {
                 Endpoint = 127.0.0.1:${server.localPort}
                 AllowedIPs = 10.77.0.1/32
                 PersistentKeepalive = 25
-            """.trimIndent())
-            Session.profile.value = profile
+            """.trimIndent()
+            val profile = Profile(config)
+            if (silent != null) {
+                val first = Saved("WG", config.replace(options, "").replace(":${server.localPort}", ":${silent.localPort}"))
+                Session.routing = Session.routing.copy(entries = listOf(first, Saved("AWG", config)), selected = first.name)
+                server.soTimeout = Failover.HANDSHAKE_MS.toInt() + 4000
+            }
+            Session.profile.value = Session.routing.current?.profile ?: profile
             try {
                 ctx.startForegroundService(service)
+                var firstPacketAt = 0L
+                if (silent != null) {
+                    silent.soTimeout = 4000
+                    silent.receive(DatagramPacket(ByteArray(4096), 4096))
+                    firstPacketAt = android.os.SystemClock.elapsedRealtime()
+                    assertEquals("WG", Session.activeName.value)
+                }
                 AwgTunnelEngine.open(b64(b), b64(AwgTunnelEngine.publicKey(a)), profile.protocol, psk, 0).use { peer ->
                     val datagram = DatagramPacket(ByteArray(4096), 4096)
                     val sink = object : PacketSink {
@@ -87,11 +111,21 @@ class VpnEchoTest {
                         server.receive(datagram)
                         peer.receive(datagram.data, datagram.length, sink)
                     }
-                    repeat(2) { readPacket(); assertTrue(datagram.length in 35..48) }
+                    repeat(2) { index ->
+                        readPacket()
+                        if (silent != null && index == 0) {
+                            val elapsed = android.os.SystemClock.elapsedRealtime() - firstPacketAt
+                            android.util.Log.i("VpnEchoTest", "Silent WG to first AWG packet in $elapsed ms")
+                            assertTrue("Unexpected switch after $elapsed ms", elapsed in
+                                (Failover.HANDSHAKE_MS - 1000)..(Failover.HANDSHAKE_MS + 2000))
+                        }
+                        assertTrue(datagram.length in 35..48)
+                    }
                     readPacket()
                     assertEquals(157, datagram.length)
                     // Allow Android to publish the VPN route before the client selects a network.
                     Thread.sleep(1000)
+                    if (silent != null) assertEquals("AWG", Session.activeName.value)
                     assertEquals(Link.ESTABLISHED, Session.link.value)
                     assertEquals("127.0.0.1", Session.endpointIp.value)
                     DatagramSocket().use { client ->

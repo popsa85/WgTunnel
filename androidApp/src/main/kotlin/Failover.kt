@@ -24,9 +24,14 @@ internal class Failover(private val count: Int, initial: Int) {
         return true
     }
 
+    class Attempt(private val start: Long) {
+        fun remainingMs(now: Long) = (HANDSHAKE_MS - (now - start)).coerceAtLeast(0)
+        fun secondsLeft(now: Long) = ((remainingMs(now) + 999) / 1000).toInt()
+    }
+
     companion object {
         const val QUIET_MS = 60_000L
-        const val HANDSHAKE_MS = 12_000L
+        const val HANDSHAKE_MS = 8_000L
         const val RETRY_MS = 30_000L
     }
 }
