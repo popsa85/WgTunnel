@@ -44,10 +44,11 @@ private fun Note(value: String) {
 }
 
 @Composable
-internal fun RowScope.Label(title: String, subtitle: String) {
+internal fun RowScope.Label(title: String, subtitle: String, detail: @Composable () -> Unit = {}) {
     Column(Modifier.weight(1f).padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
         Text(title, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
         Note(subtitle)
+        detail()
     }
 }
 

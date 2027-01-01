@@ -47,7 +47,26 @@ fun Home(state: Library, running: Boolean, status: String, busy: Boolean,
     var adding by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf<Saved?>(null) }
     var collapsed by remember { mutableStateOf(false) }
-    val enabled = !busy && !running
+    var queue by remember { mutableStateOf(emptyList<Saved>()) }
+    val results = remember(state.entries, running) { mutableStateMapOf<Saved, ProbeResult>() }
+    val checking = queue.isNotEmpty()
+    val enabled = !busy && !running && !checking
+    LaunchedEffect(queue, running, state.entries) {
+        if (running || queue.any { it !in state.entries }) {
+            queue = emptyList()
+            return@LaunchedEffect
+        }
+        val batch = queue
+        try {
+            for (item in batch) {
+                results[item] = ProbeResult.Checking
+                results[item] = probeTunnel(item.profile)
+            }
+        } finally {
+            batch.forEach { if (results[it] == ProbeResult.Checking) results.remove(it) }
+            if (queue === batch) queue = emptyList()
+        }
+    }
     val needsApps = state.mode == Mode.INCLUDE && state.included.isEmpty()
     val action = when {
         running -> "Отключить"
@@ -58,6 +77,7 @@ fun Home(state: Library, running: Boolean, status: String, busy: Boolean,
     val haptic = LocalHapticFeedback.current
     val activate: () -> Unit = {
         if (!busy) {
+            queue = emptyList()
             if (state.haptics) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
             when {
                 running -> toggle()
@@ -118,12 +138,19 @@ fun Home(state: Library, running: Boolean, status: String, busy: Boolean,
                     }
                 }
                 item {
-                    Row(Modifier.fillMaxWidth().height(34.dp).clip(RoundedCornerShape(12.dp))
+                    Row(Modifier.fillMaxWidth().height(48.dp).clip(RoundedCornerShape(12.dp))
                         .clickable(enabled = state.entries.isNotEmpty()) { collapsed = !collapsed }
                         .padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text("Туннели", fontWeight = FontWeight.SemiBold, fontSize = 19.sp)
                         Text("  ${state.entries.size}", color = muted)
                         Spacer(Modifier.weight(1f))
+                        if (state.entries.isNotEmpty() && !running) {
+                            TextButton(enabled = !busy, onClick = {
+                                collapsed = false
+                                results.clear()
+                                queue = if (checking) emptyList() else state.entries
+                            }) { Text(if (checking) "Остановить" else "Проверить все") }
+                        }
                         if (state.entries.isNotEmpty()) Icon(if (collapsed) Icons.Default.KeyboardArrowDown
                             else Icons.Default.KeyboardArrowUp, if (collapsed) "Развернуть" else "Свернуть", tint = muted)
                     }
@@ -138,9 +165,10 @@ fun Home(state: Library, running: Boolean, status: String, busy: Boolean,
                     )
                 }
                 if (!collapsed) items(state.entries, key = { it.name }) { item ->
-                    ProfileRow(item, item == state.current, enabled, { select(item) }, { edit(item) }, { removing = item })
+                    ProfileRow(item, item == state.current, enabled, { select(item) }, { edit(item) },
+                        { removing = item }, results[item], { queue = listOf(item) })
                 }
-                if (running) item { Text("Для изменения туннеля отключите VPN", color = muted, fontSize = 13.sp) }
+                if (running) item { Text("Для проверки или изменения туннелей отключите VPN", color = muted, fontSize = 13.sp) }
             }
             val hero: @Composable () -> Unit = {
                 Connection(state.current?.name, running, status, action, compact && !wide, activate)
@@ -179,7 +207,7 @@ private fun RouteIcon() {
 
 @Composable
 private fun ProfileRow(item: Saved, selected: Boolean, enabled: Boolean, select: () -> Unit,
-                       edit: () -> Unit, delete: () -> Unit) {
+                       edit: () -> Unit, delete: () -> Unit, result: ProbeResult?, probe: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     val bg by animateColorAsState(if (selected) Color(0xff193440) else Color(0xff171f34), label = "profile")
     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(bg)
@@ -199,11 +227,26 @@ private fun ProfileRow(item: Saved, selected: Boolean, enabled: Boolean, select:
         val connectedIp by Session.endpointIp.collectAsState()
         val host = item.profile.host
         val address = if (selected) connectedIp ?: host else host
-        Label(item.name, "${item.kind}  ·  $address")
+        Label(item.name, "${item.kind}  ·  $address") {
+            if (result != null) {
+                val (text, color) = when (result) {
+                    ProbeResult.Checking -> "Проверка…" to blue
+                    is ProbeResult.Available -> "Доступен · ${result.millis} мс" to mint
+                    ProbeResult.Timeout -> "Нет ответа" to coral
+                    ProbeResult.UnknownHost -> "Не найден адрес сервера" to coral
+                    ProbeResult.Failed -> "Ошибка подключения" to coral
+                }
+                Text(text, color = color, fontSize = 13.sp)
+            }
+        }
         if (selected) Icon(Icons.Default.Check, "Выбран", Modifier.size(20.dp), tint = mint)
         Box {
             IconButton(onClick = { menu = true }, enabled = enabled) { Icon(Icons.Default.MoreVert, "Действия") }
             TunnelMenu(menu, { menu = false }) {
+                MenuAction("Проверить доступность", blue, { Icon(Icons.Default.Refresh, null, Modifier.size(20.dp)) }) {
+                    menu = false; probe()
+                }
+                MenuDivider()
                 MenuAction("Изменить", mint, { Icon(Icons.Default.Edit, null, Modifier.size(20.dp)) }) {
                     menu = false; edit()
                 }
