@@ -38,20 +38,21 @@ class VpnTileService : TileService() {
             val stored = withContext(Dispatchers.IO) {
                 runCatching { Vault(applicationContext).read().current?.name }.getOrNull()
             }
-            combine(Session.running, Session.link, Session.selectedName) { running, link, name ->
-                Triple(running, link, if (running) Session.routing.selected else (name ?: stored)?.takeIf { it.isNotBlank() })
+            combine(Session.running, Session.link, Session.selectedName, Session.activeName) { running, link, name, active ->
+                Triple(running, link, if (running) active ?: Session.routing.selected else (name ?: stored)?.takeIf { it.isNotBlank() })
             }
                 .collect { (running, link, name) ->
                     val tile = qsTile ?: return@collect
                     val status = when {
                         !running -> "Отключено"
                         link == Link.CONNECTING -> "Подключение…"
+                        link == Link.UNAVAILABLE -> "Все туннели недоступны"
                         link == Link.NO_REPLY -> "Нет ответа"
                         link == Link.ESTABLISHED -> "Подключено"
                         else -> "Остановка…"
                     }
                     tile.state = if (running) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-                    if (Build.VERSION.SDK_INT >= 29) tile.subtitle = name ?: "Туннель не выбран"
+                    if (Build.VERSION.SDK_INT >= 29) tile.subtitle = if (link == Link.UNAVAILABLE) status else name ?: "Туннель не выбран"
                     tile.contentDescription = "${getString(R.string.app_name)}, ${name.orEmpty()}, $status"
                     tile.updateTile()
                 }

@@ -96,6 +96,28 @@ fun AppSettings(state: Library, busy: Boolean, addTile: () -> Unit, save: (Libra
                     modifier = Modifier.fillMaxWidth()) { Text("Проверить сейчас") }
             }
         }
+        val prefs = remember(context) { context.getSharedPreferences("vpn", android.content.Context.MODE_PRIVATE) }
+        var failover by remember { mutableStateOf(prefs.getBoolean("failover", false)) }
+        val running by Session.running.collectAsState()
+        val permission = androidx.activity.compose.rememberLauncherForActivityResult(
+            androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+        ) { granted ->
+            if (!granted) android.widget.Toast.makeText(context,
+                "Без уведомлений предупреждение будет видно только в приложении", android.widget.Toast.LENGTH_LONG).show()
+        }
+        Tile {
+            Label("Автопереключение туннелей", when {
+                running -> "Чтобы изменить настройку, отключите VPN"
+                else -> "Если сервер не отвечает, пробовать другие туннели по порядку"
+            })
+            Switch(failover, { enabled ->
+                prefs.edit().putBoolean("failover", enabled).apply()
+                failover = enabled
+                if (enabled && android.os.Build.VERSION.SDK_INT >= 33) {
+                    permission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }, enabled = !running && !busy)
+        }
         Tile(onClick = addTile) {
             Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_vpn), null, Modifier.size(26.dp),
                 tint = MaterialTheme.colorScheme.primary)

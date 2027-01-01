@@ -15,9 +15,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 
 data class Sample(val time: Long, val sent: Long, val received: Long)
 
-enum class Link { IDLE, CONNECTING, ESTABLISHED, NO_REPLY }
+enum class Link { IDLE, CONNECTING, ESTABLISHED, NO_REPLY, UNAVAILABLE }
 
 object Session {
+    val activeName = MutableStateFlow<String?>(null)
     val selectedName = MutableStateFlow<String?>(null)
     val link = MutableStateFlow(Link.IDLE)
     val endpointIp = MutableStateFlow<String?>(null)
@@ -48,6 +49,7 @@ class TunnelService : VpnService() {
         if (!Session.running.compareAndSet(false, true)) return START_NOT_STICKY
         stopping = false
         val rules = Session.routing
+        Session.activeName.value = rules.selected
         Session.history.value = emptyList()
         Session.attemptStart.value = elapsedRealtime()
         Session.link.value = Link.CONNECTING
@@ -68,7 +70,9 @@ class TunnelService : VpnService() {
         worker.execute {
             try {
                 Session.status.value = "Подключение…"
-                runVpn(profile, rules)
+                val auto = getSharedPreferences("vpn", MODE_PRIVATE).getBoolean("failover", false)
+                if (auto && rules.current != null) runAutomatic(rules)
+                else runVpn(profile, rules)
             } catch (_: android.content.pm.PackageManager.NameNotFoundException) {
                 Session.status.value = "Приложение удалено. Обновите список в настройках"
             } catch (_: UnknownHostException) {
@@ -78,6 +82,8 @@ class TunnelService : VpnService() {
             } catch (_: Exception) {
                 Session.status.value = "Ошибка TUN или UDP. Проверьте сеть и разрешение VPN"
             } finally {
+                clearAlert()
+                Session.activeName.value = null
                 if (stopping) Session.status.value = "Отключено"
                 Session.endpointIp.value = null
                 Session.link.value = Link.IDLE
@@ -99,6 +105,120 @@ class TunnelService : VpnService() {
         super.onDestroy()
     }
 
+    private fun vpnBuilder(p: Profile, rules: Library): Builder {
+        val builder = Builder().setSession(getString(R.string.app_name)).setMtu(p.mtu).setBlocking(false)
+        require(rules.mode != Mode.INCLUDE || rules.packages.isNotEmpty())
+        for (pkg in rules.packages) {
+            when (rules.mode) {
+                Mode.INCLUDE -> builder.addAllowedApplication(pkg)
+                Mode.EXCLUDE -> builder.addDisallowedApplication(pkg)
+                Mode.ALL -> Unit
+            }
+        }
+        p.addresses.forEach { builder.addAddress(it.ip, it.bits) }
+        p.routes.forEach { builder.addRoute(it.ip, it.bits) }
+        p.dns.forEach { builder.addDnsServer(it) }
+        return builder
+    }
+
+    private fun clearAlert() = getSystemService(NotificationManager::class.java).cancel(2)
+
+    private fun alertUnavailable() {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(NotificationChannel("outages", "Недоступность туннелей",
+            NotificationManager.IMPORTANCE_HIGH))
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED) return
+        manager.notify(2, Notification.Builder(this, "outages")
+            .setSmallIcon(R.drawable.ic_vpn)
+            .setContentTitle("Все туннели недоступны")
+            .setContentText("Wg Tunnel продолжит попытки подключения")
+            .setContentIntent(PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
+                PendingIntent.FLAG_IMMUTABLE))
+            .setOnlyAlertOnce(true).build())
+    }
+
+    // Resolve backup hosts on the physical network even when the previous VPN DNS is down.
+    private fun resolve(host: String): InetAddress {
+        Os.inet_pton(AF_INET, host)?.let { return it }
+        Os.inet_pton(AF_INET6, host)?.let { return it }
+        val cm = getSystemService(android.net.ConnectivityManager::class.java)
+        fun usable(network: android.net.Network): Boolean {
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            return caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }
+        val network = cm.activeNetwork?.takeIf(::usable) ?: cm.allNetworks.firstOrNull(::usable)
+            ?: throw UnknownHostException()
+        return network.getByName(host)
+    }
+
+    private fun runAutomatic(rules: Library) {
+        val order = Failover(rules.entries.size, rules.entries.indexOf(rules.current))
+        var tun: ParcelFileDescriptor? = null
+        var installed = checkNotNull(rules.current).profile
+        try {
+            // Keep the existing interface until Android accepts its replacement.
+            if (stopping) return
+            tun = checkNotNull(vpnBuilder(installed, rules).establish())
+            while (!stopping) {
+                val entry = rules.entries[order.index]
+                val p = entry.profile
+                if (Session.activeName.value != entry.name) Session.endpointIp.value = null
+                Session.activeName.value = entry.name
+                var established = false
+                try {
+                    val endpoint = resolve(p.host)
+                    if (stopping) return
+                    DatagramSocket(p.localPort).use { socket ->
+                        check(protect(socket))
+                        socket.connect(endpoint, p.port)
+                        Session.endpointIp.value = endpoint.hostAddress
+                        ParcelFileDescriptor.fromDatagramSocket(socket).use { udp ->
+                            p.open().use { tunnel ->
+                                pump(p, checkNotNull(tun).fileDescriptor, udp.fileDescriptor, tunnel) {
+                                    if (installed !== p) {
+                                        val old = tun
+                                        tun = checkNotNull(vpnBuilder(p, rules).establish())
+                                        installed = p
+                                        old?.close()
+                                    }
+                                    if (Session.link.value != Link.ESTABLISHED) {
+                                        Session.history.value = emptyList()
+                                        Session.attemptStart.value = elapsedRealtime()
+                                    }
+                                    if (order.unavailable) clearAlert()
+                                    order.established()
+                                    established = true
+                                    checkNotNull(tun).fileDescriptor
+                                }
+                            }
+                        }
+                    }
+                } catch (_: java.io.IOException) {
+                    // DNS and socket failures count as a failed peer attempt.
+                } catch (_: ErrnoException) {
+                    // Network changes can invalidate the connected UDP socket.
+                }
+                if (stopping) return
+                if (established) continue // Confirm a quiet or broken session with a fresh handshake.
+                Session.endpointIp.value = null
+                Session.history.value = emptyList()
+                val wasDown = order.unavailable
+                val pause = order.failed()
+                Session.link.value = if (order.unavailable) Link.UNAVAILABLE else Link.CONNECTING
+                if (!wasDown && order.unavailable) alertUnavailable()
+                if (pause) {
+                    val until = elapsedRealtime() + Failover.RETRY_MS
+                    while (!stopping && elapsedRealtime() < until) Thread.sleep(150)
+                }
+            }
+        } finally {
+            tun?.close()
+        }
+    }
+
     private fun runVpn(p: Profile, rules: Library) {
         val endpoint = InetAddress.getByName(p.host)
         if (stopping) return
@@ -106,18 +226,7 @@ class TunnelService : VpnService() {
             check(protect(socket))
             socket.connect(endpoint, p.port)
             Session.endpointIp.value = endpoint.hostAddress
-            val builder = Builder().setSession(getString(R.string.app_name)).setMtu(p.mtu).setBlocking(false)
-            require(rules.mode != Mode.INCLUDE || rules.packages.isNotEmpty())
-            for (pkg in rules.packages) {
-                when (rules.mode) {
-                    Mode.INCLUDE -> builder.addAllowedApplication(pkg)
-                    Mode.EXCLUDE -> builder.addDisallowedApplication(pkg)
-                    Mode.ALL -> Unit
-                }
-            }
-            p.addresses.forEach { builder.addAddress(it.ip, it.bits) }
-            p.routes.forEach { builder.addRoute(it.ip, it.bits) }
-            p.dns.forEach { builder.addDnsServer(it) }
+            val builder = vpnBuilder(p, rules)
             ParcelFileDescriptor.fromDatagramSocket(socket).use { udp ->
                 p.open().use { tunnel ->
                     if (stopping) return
@@ -130,10 +239,16 @@ class TunnelService : VpnService() {
     }
 
     private fun pump(p: Profile, tun: java.io.FileDescriptor, udp: java.io.FileDescriptor,
-                     tunnel: dev.awgproxy.shared.PacketTunnel) {
+                     tunnel: dev.awgproxy.shared.PacketTunnel,
+                     onReady: (() -> java.io.FileDescriptor)? = null) {
+        var ready = onReady == null
+        val attempt = elapsedRealtime()
+        var lastReply = attempt
+        var currentTun = tun
         val fds = arrayOf(tun, udp).map { descriptor ->
             StructPollfd().apply { fd = descriptor; events = POLLIN.toShort() }
         }.toTypedArray()
+        val udpOnly = arrayOf(fds[1])
         val ip = ByteArray(p.mtu + 64)
         val ipView = ByteBuffer.wrap(ip)
         val wire = ByteArray(65536)
@@ -149,21 +264,36 @@ class TunnelService : VpnService() {
             override fun plaintext(packet: ByteBuffer) {
                 if (p.routes.none { it.permits(packet) }) return
                 val n = packet.remaining()
-                check(Os.write(tun, packet) == n)
+                check(Os.write(currentTun, packet) == n)
                 received += n
                 lastData = elapsedRealtime()
             }
         }
         // awgtun sends a transport keepalive after accepting the handshake response.
         // Count only output produced while processing a packet from the connected peer.
+        fun acknowledge() {
+            lastReply = elapsedRealtime()
+            if (!ready) {
+                currentTun = checkNotNull(onReady).invoke()
+                // Preserve cumulative counters when refreshing a quiet peer.
+                Session.history.value.lastOrNull()?.let { previous ->
+                    sent += previous.sent
+                    received += previous.received
+                    lastData = previous.time
+                }
+                fds[0].fd = currentTun
+                ready = true
+            }
+            Session.link.value = Link.ESTABLISHED
+        }
         val incoming = object : PacketSink {
             override fun network(packet: ByteBuffer) {
                 sink.network(packet)
-                Session.link.value = Link.ESTABLISHED
+                acknowledge()
             }
             override fun plaintext(packet: ByteBuffer) {
+                acknowledge()
                 sink.plaintext(packet)
-                Session.link.value = Link.ESTABLISHED
             }
         }
         tunnel.encrypt(ByteArray(0), 0, sink)
@@ -172,12 +302,19 @@ class TunnelService : VpnService() {
         while (!stopping) {
             try {
                 val now = elapsedRealtime()
+                if (onReady != null) {
+                    if (!ready && now - attempt >= 1500) {
+                        Session.link.compareAndSet(Link.ESTABLISHED, Link.CONNECTING)
+                    }
+                    if (!ready && now - attempt >= Failover.HANDSHAKE_MS) return
+                    if (ready && now - lastReply >= Failover.QUIET_MS) return
+                }
                 if (now >= nextTick) {
                     tunnel.tick(sink)
                     nextTick = now + 100
                 }
-                if (now >= nextReport) {
-                    if (now - Session.started >= 15000) {
+                if (ready && now >= nextReport) {
+                    if (onReady == null && now - Session.started >= 15000) {
                         Session.link.compareAndSet(Link.CONNECTING, Link.NO_REPLY)
                     }
                     val state = when {
@@ -189,10 +326,15 @@ class TunnelService : VpnService() {
                     Session.status.value = state
                     nextReport = now + 500
                 }
-                Os.poll(fds, 100)
+                // Do not feed queued IP packets to a candidate before its handshake.
+                Os.poll(if (ready) fds else udpOnly, 100)
                 for ((i, fd) in fds.withIndex()) {
+                    if (!ready && i == 0) continue
                     val flags = fd.revents.toInt()
-                    check(flags and (POLLERR or POLLHUP or POLLNVAL) == 0)
+                    if (flags and (POLLERR or POLLHUP or POLLNVAL) != 0) {
+                        if (i == 1 && onReady != null) return
+                        error("VPN descriptor error")
+                    }
                     if (flags and POLLIN == 0) continue
                     val buffer = if (i == 0) ip else wire
                     val n = Os.read(fd.fd, buffer, 0, buffer.size)

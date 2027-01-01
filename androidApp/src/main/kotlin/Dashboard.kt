@@ -342,11 +342,12 @@ private fun Connection(name: String?, running: Boolean, status: String, action: 
         Text(when {
             !running && status != "Отключено" -> status
             !running -> name?.let { "$it  ·  VPN отключён" } ?: "Добавьте первый туннель"
+            link == Link.UNAVAILABLE -> "Все туннели недоступны · повторяем попытки"
             link == Link.NO_REPLY -> "Сервер не отвечает · повторяем попытки"
-            !active -> "Подключение…"
+            !active -> "Подключение к «${name.orEmpty()}»…"
             status.startsWith("Нет входящих") -> status
             else -> "${name.orEmpty()}  ·  VPN подключён"
-        }, color=if (running) accent else muted, fontSize=15.sp, maxLines=2, overflow=TextOverflow.Ellipsis)
+        }, color=if (link == Link.UNAVAILABLE) coral else if (running) accent else muted, fontSize=15.sp, maxLines=2, overflow=TextOverflow.Ellipsis)
     }
 }
 

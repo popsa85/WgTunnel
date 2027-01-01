@@ -131,6 +131,7 @@ class MainActivity : ComponentActivity() {
             val state = library
             val running by Session.running.collectAsState()
             val status by Session.status.collectAsState()
+            val activeName by Session.activeName.collectAsState()
 
             SideEffect {
                 WindowCompat.getInsetsController(window, window.decorView).apply {
@@ -171,7 +172,8 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                             when (page) {
-                                Page.HOME -> Home(state, running, status, busy,
+                                Page.HOME -> Home(if (running && activeName != null) state.copy(selected = activeName) else state,
+                                    running, status, busy,
                                     settings = { page = Page.SETTINGS }, routing = { page = Page.ROUTING },
                                     scan = { page = Page.QR }, edit = { edit(it) }, importFile = { picker.launch("*/*") },
                                     select = { save(state.copy(selected = it.name)) },
